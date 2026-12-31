@@ -1,0 +1,141 @@
+diff --git a/core/src/fujinet_runtime.c b/core/src/fujinet_runtime.c
+--- a/core/src/fujinet_runtime.c
++++ b/core/src/fujinet_runtime.c
+@@ -51,6 +51,7 @@ static last_error_fn g_last_error;
+ static read_audio_fn g_read_audio;
+ static clear_audio_fn g_clear_audio;
+ static copy_log_fn g_copy_log;
++static int (*g_is_running)(void);
+ 
+ static int load_library_locked(struct intvsession *s)
+ {
+@@ -64,17 +65,19 @@ static int load_library_locked(struct intvsession *s)
+         return -1;
+     }
+     g_start = (start_runtime_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_start_runtime");
++        g_handle, "fujinet_android_start_runtime");
+     g_stop = (stop_runtime_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_stop_runtime");
++        g_handle, "fujinet_android_stop_runtime");
+     g_last_error = (last_error_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_last_error_message");
++        g_handle, "fujinet_android_last_error_message");
+     g_read_audio = (read_audio_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_read_audio");
++        g_handle, "fujinet_android_read_audio");
+     g_clear_audio = (clear_audio_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_clear_audio");
++        g_handle, "fujinet_android_clear_audio");
+     g_copy_log = (copy_log_fn)intv_dynlib_sym(
+-        g_handle, "fujinet_desktop_copy_recent_log");
++        g_handle, "fujinet_android_copy_recent_log");
++    g_is_running = (int (*)(void))intv_dynlib_sym(
++        g_handle, "fujinet_android_is_running");
+ 
+     if (!g_start || !g_stop || !g_last_error) {
+         session_set_error(s, "%s is missing the desktop runtime contract",
+@@ -339,3 +342,21 @@ void fujinet_mix_audio(struct intvsession *s, int16_t *buf, int nsamples,
+         samples_left -= produced;
+     }
+ }
++
++int intvsession_fujinet_ended(const intvsession *s)
++{
++    return s->fujinet_running && g_is_running && !g_is_running();
++}
++
++int intvsession_fujinet_restart(intvsession *s)
++{
++    if (s->fujinet_external)
++        return -1;
++    fujinet_stop(s);
++    return fujinet_start(s) == 0 && fujinet_wait_for_boip(s, 5000) == 0 ? 0 : -1;
++}
++
++void intvsession_mix_speech(intvsession *s, int16_t *buf, int count)
++{
++    fujinet_mix_audio(s, buf, count, INTVSESSION_AUDIO_RATE);
++}
+diff --git a/core/src/paths.c b/core/src/paths.c
+--- a/core/src/paths.c
++++ b/core/src/paths.c
+@@ -283,73 +283,12 @@ int paths_init(struct intvsession *s, const char *config_dir,
+  * Modelled closely on fujinet-go-coco-desktop's paths_provision_fujinet. */
+ int paths_provision_fujinet(struct intvsession *s)
+ {
+-    const char *env;
+-    char src_root[INTV_PATH_MAX];
+-    char probe[INTV_PATH_MAX];
+-
+-    if (!s->fujinet_lib[0]) {
+-        static const char *const names[] = {
+-            "libfujinet.so", "libfujinet.dylib", "fujinet.dll"};
+-        const char *const dirs[] = {exe_dir(), INTV_INSTALL_LIBDIR,
+-                                    INTV_DEV_FUJINET_OUT};
+-        const size_t nnames = sizeof(names) / sizeof(names[0]);
+-        const size_t ndirs = sizeof(dirs) / sizeof(dirs[0]);
+-        size_t di, ni;
+-        env = getenv("FUJINET_LIB");
+-        if (env && is_file(env)) {
+-            snprintf(s->fujinet_lib, sizeof(s->fujinet_lib), "%s", env);
+-        } else {
+-            for (di = 0; di < ndirs && !s->fujinet_lib[0]; di++)
+-                for (ni = 0; ni < nnames && !s->fujinet_lib[0]; ni++) {
+-                    if (!dirs[di][0])
+-                        continue;
+-                    snprintf(probe, sizeof(probe), "%s/%s", dirs[di],
+-                             names[ni]);
+-                    if (is_file(probe))
+-                        snprintf(s->fujinet_lib, sizeof(s->fujinet_lib),
+-                                 "%s", probe);
+-                }
+-        }
+-    }
+-    if (!s->fujinet_lib[0])
+-        return -1; /* no runtime available; session runs without FujiNet */
+-
++    /* The app's own library, by the linker's search; the app has put the rest
++     * where it belongs (RuntimeInstaller.kt). */
++    snprintf(s->fujinet_lib, sizeof(s->fujinet_lib), "libfujinet.so");
+     if (!is_file(s->fujinet_config)) {
+-        src_root[0] = '\0';
+-        if (!src_root[0] && exe_dir()[0]) {
+-            snprintf(probe, sizeof(probe), "%s/fujinet/fnconfig.ini",
+-                     exe_dir());
+-            if (is_file(probe))
+-                snprintf(src_root, sizeof(src_root), "%s/fujinet", exe_dir());
+-        }
+-        if (!src_root[0]) {
+-            snprintf(probe, sizeof(probe), "%s/fujinet/fnconfig.ini",
+-                     INTV_INSTALL_DATADIR);
+-            if (is_file(probe))
+-                snprintf(src_root, sizeof(src_root), "%s/fujinet",
+-                         INTV_INSTALL_DATADIR);
+-        }
+-        if (!src_root[0]) {
+-            snprintf(probe, sizeof(probe), "%s/fnconfig.ini",
+-                     INTV_DEV_FUJINET_OUT);
+-            if (is_file(probe))
+-                snprintf(src_root, sizeof(src_root), "%s",
+-                         INTV_DEV_FUJINET_OUT);
+-        }
+-        if (!src_root[0]) {
+-            session_set_error(s, "FujiNet runtime data not found (looked in "
+-                              "%s and %s)", INTV_INSTALL_DATADIR,
+-                              INTV_DEV_FUJINET_OUT);
+-            s->fujinet_lib[0] = '\0';
+-            return -1;
+-        }
+-        mkdir_p(s->fujinet_root);
+-        snprintf(probe, sizeof(probe), "%s/fnconfig.ini", src_root);
+-        copy_file(probe, s->fujinet_config);
+-        snprintf(probe, sizeof(probe), "%s/data", src_root);
+-        if (is_dir(probe)) copy_tree(probe, s->fujinet_data);
+-        snprintf(probe, sizeof(probe), "%s/SD", src_root);
+-        if (is_dir(probe)) copy_tree(probe, s->fujinet_sd);
++        session_set_error(s, "%s is missing", s->fujinet_config);
++        return -1;
+     }
+     mkdir_p(s->fujinet_sd);
+     mkdir_p(s->fujinet_data);

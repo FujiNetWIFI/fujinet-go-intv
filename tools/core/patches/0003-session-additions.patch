@@ -1,0 +1,238 @@
+diff --git a/core/include/intvsession.h b/core/include/intvsession.h
+--- a/core/include/intvsession.h
++++ b/core/include/intvsession.h
+@@ -319,6 +319,12 @@ void intvsession_pad_disc(intvsession *s, intvsession_pad_side side,
+ void intvsession_pointer_set(intvsession *s, intvsession_pad_side side,
+                              int key, int disc);
+ 
++/* The app's own: all that its fingers and a remote hold of one side at once.
++ * bit (1 << intvsession_key) for each key, and a disc position or -1. The same
++ * source as pointer_set, but the other sides keep theirs. */
++void intvsession_touch_set(intvsession *s, intvsession_pad_side side,
++                           unsigned keys, int disc);
++
+ /* Letting go. release_all is for focus loss and for entering Map mode: the
+  * KEYBOARD's and the POINTER's holds on every side. The pads' holds stay (each
+  * pad knows when it lets go). release_pointer / release_keyboard are the two
+@@ -955,6 +961,15 @@ const char *intvsession_boip_endpoint(const intvsession *s);
+ /* Whether the emulator's FujiNet mailbox is connected to FujiNet over BoIP
+  * (it keeps retrying while not). */
+ int         intvsession_fujinet_link(const intvsession *s);
++/* The app's own. The in-process FujiNet ended by itself, as its web page's
++ * Restart does; and its start again under the running console: 0, or -1. */
++int         intvsession_fujinet_ended(const intvsession *s);
++int         intvsession_fujinet_restart(intvsession *s);
++/* The replies the console waited for since the last call, and how many of them
++ * took more than 4 ms. */
++void        intvsession_fujinet_timing(unsigned *served, unsigned *late);
++/* FujiNet's speech over a mono mix at INTVSESSION_AUDIO_RATE, in place. */
++void        intvsession_mix_speech(intvsession *s, int16_t *buf, int count);
+ const char *intvsession_fujinet_webui_url(const intvsession *s);
+ /* Copies the most recent FujiNet console output (NUL-terminated) into dst;
+  * returns the number of bytes written (excluding the NUL). */
+@@ -1075,6 +1090,8 @@ unsigned    intvsession_overlay_generation(intvsession *s);
+ /* 1 while a game is running (copies its name, the boot path's or cart
+  * file's last part, into dst), 0 for CONFIG / off ("" in dst). */
+ int         intvsession_overlay_game(intvsession *s, char *dst, int dstsz);
++/* The game's CRC-32, or 0 in CONFIG. */
++uint32_t    intvsession_game_crc(intvsession *s);
+ /* The card the game was recognised as, or -1: "Automatic (<title>)". */
+ int         intvsession_overlay_auto(intvsession *s);
+ /* This game's pick: INTVSESSION_OVERLAY_AUTO, _NONE, or a card; remembered
+@@ -1088,11 +1105,9 @@ int         intvsession_overlay_card(intvsession *s);
+  * card for the right hand controller: sides 1 and 3 (Right, ECS Right) get
+  * it; 0 and 2 the left one. Ids are stable for the process. */
+ int         intvsession_overlay_image(intvsession *s, int side);
+-/* Decodes an image, cropped to the card: w x h XRGB8888 pixels (tightly
+- * packed, the frames' format), or NULL. Free with intvsession_overlay_free.
+- * Takes a few milliseconds: decode once per id and keep it. */
+-uint32_t   *intvsession_overlay_decode(int image, int *w, int *h);
+-void        intvsession_overlay_free(uint32_t *pixels);
++/* An image's file under the app's assets/overlays/, and the card's outline in
++ * it: x0, y0, x1, y1 inclusive. NULL for a number that is none. */
++const char *intvsession_overlay_file(int image, int crop[4]);
+ 
+ /* ---- the ECS keyboard (the F10 window) -------------------------------------
+  * 48 physical keys in the order of the real keyboard (DESIGN-intv.md section
+diff --git a/core/src/input.c b/core/src/input.c
+--- a/core/src/input.c
++++ b/core/src/input.c
+@@ -296,6 +296,26 @@ void intvsession_pointer_set(intvsession *s, intvsession_pad_side side,
+     pthread_mutex_unlock(&s_mtx);
+ }
+ 
++void intvsession_touch_set(intvsession *s, intvsession_pad_side side,
++                           unsigned keys, int disc)
++{
++    side_state *st;
++    (void)s;
++    if (side < 0 || side >= INTV_SIDES)
++        return;
++    if (disc < 0 || disc >= INTVSESSION_DISC_POSITIONS)
++        disc = -1;
++    pthread_mutex_lock(&s_mtx);
++    init_locked();
++    st = &s_side[side];
++    st->keys[INTV_SRC_POINTER] = (uint16_t)(keys & ((1u << NUM_KEYS) - 1));
++    if (disc >= 0 && disc != st->disc[INTV_SRC_POINTER])
++        st->stamp[INTV_SRC_POINTER] = ++s_stamp;
++    st->disc[INTV_SRC_POINTER] = (int16_t)disc;
++    forward_locked();
++    pthread_mutex_unlock(&s_mtx);
++}
++
+ void intvsession_release_pointer(intvsession *s)
+ {
+     (void)s;
+diff --git a/core/src/overlay.c b/core/src/overlay.c
+--- a/core/src/overlay.c
++++ b/core/src/overlay.c
+@@ -529,47 +529,21 @@ int intvsession_overlay_image(intvsession *s, int side)
+     return intv_overlay_cards[c].left;
+ }
+ 
+-uint32_t *intvsession_overlay_decode(int image, int *w, int *h)
++uint32_t intvsession_game_crc(intvsession *s)
+ {
+-    const intv_overlay_image *im;
+-    unsigned char *rgb;
+-    uint32_t *px;
+-    int iw = 0, ih = 0, cw, ch, x, y;
+-
+-    if (w) *w = 0;
+-    if (h) *h = 0;
+-    if (image < 0 || image >= intv_overlay_image_count)
+-        return NULL;
+-    im = &intv_overlay_images[image];
+-    rgb = overlay_jpeg_decode((const unsigned char *)im->jpg, (int)im->len,
+-                              &iw, &ih);
+-    if (!rgb)
+-        return NULL;
+-    if (im->crop[2] >= iw || im->crop[3] >= ih) {
+-        overlay_jpeg_free(rgb);
+-        return NULL;
+-    }
+-    cw = im->crop[2] - im->crop[0] + 1;
+-    ch = im->crop[3] - im->crop[1] + 1;
+-    px = malloc((size_t)cw * (size_t)ch * sizeof(*px));
+-    if (px) {
+-        for (y = 0; y < ch; y++) {
+-            const unsigned char *src =
+-                rgb + ((size_t)(y + im->crop[1]) * (size_t)iw +
+-                       (size_t)im->crop[0]) * 3;
+-            uint32_t *dst = px + (size_t)y * (size_t)cw;
+-            for (x = 0; x < cw; x++, src += 3)
+-                dst[x] = 0xFF000000u | ((uint32_t)src[0] << 16) |
+-                         ((uint32_t)src[1] << 8) | src[2];
+-        }
+-        if (w) *w = cw;
+-        if (h) *h = ch;
+-    }
+-    overlay_jpeg_free(rgb);
+-    return px;
++    uint32_t crc;
++    pthread_mutex_lock(&s->overlay_mtx);
++    crc = s->overlay_has_game ? s->overlay_crc : 0;
++    pthread_mutex_unlock(&s->overlay_mtx);
++    return crc;
+ }
+ 
+-void intvsession_overlay_free(uint32_t *pixels)
++const char *intvsession_overlay_file(int image, int crop[4])
+ {
+-    free(pixels);
++    int i;
++    if (image < 0 || image >= intv_overlay_image_count)
++        return NULL;
++    for (i = 0; i < 4; i++)
++        crop[i] = intv_overlay_images[image].crop[i];
++    return intv_overlay_images[image].jpg;
+ }
+diff --git a/core/src/session.c b/core/src/session.c
+--- a/core/src/session.c
++++ b/core/src/session.c
+@@ -105,14 +105,20 @@ const char *intvsession_cart_path(intvsession *s)
+     return (path && path[0]) ? path : "";
+ }
+ 
++static void machine_stop(intvsession *s);
++
+ int intvsession_load_cart(intvsession *s, const char *path)
+ {
+-    intvsession_stop(s);
++    intvsession_start_opts opts;
++
++    /* Another cartridge is nothing to FujiNet: it stays on, as beside a real
++     * console, unless the settings want the other kind now. */
++    machine_stop(s);
+     intvsession_set_str(s, "cart", path && path[0] ? path : "");
+     intvsession_settings_flush(s);
+-
+-    intvsession_start_opts opts;
+     intvsession_default_opts(s, &opts);
++    if (opts.external_fujinet)
++        fujinet_stop(s);
+     return intvsession_start(s, &opts);
+ }
+ 
+@@ -269,7 +275,7 @@ int intvsession_start(intvsession *s, const intvsession_start_opts *opts)
+         }
+         s->fujinet_external = 1;
+         s->webui_url[0] = '\0';
+-    } else if (fujinet_start(s) == 0) {
++    } else if (!s->fujinet_running && fujinet_start(s) == 0) {
+         fujinet_wait_for_boip(s, 3000);
+     }
+     snprintf(s->boip_endpoint, sizeof(s->boip_endpoint), "%s:%d",
+@@ -302,6 +308,15 @@ int intvsession_start(intvsession *s, const intvsession_start_opts *opts)
+         fujinet_stop(s);
+         return -1;
+     }
++    if (!intv_host_wait_up(10000)) {
++        session_set_error(s, opts->cart_path
++                          ? "the Intellivision cannot run this cartridge"
++                          : "the Intellivision did not start");
++        overlay_on_stop(s);
++        intv_host_stop();
++        fujinet_stop(s);
++        return -1;
++    }
+     /* Best-effort: no gamepads attached is not a session-start failure, and
+      * neither is no audio device (session_set_error still records why, for
+      * a frontend that wants to surface it, but silence over sound is far
+@@ -312,23 +327,33 @@ int intvsession_start(intvsession *s, const intvsession_start_opts *opts)
+     return 0;
+ }
+ 
+-void intvsession_stop(intvsession *s)
++static void machine_stop(intvsession *s)
+ {
+     intv_gamepad_stop();
+     audio_stop(s);
+     intv_host_stop();
+-    fujinet_stop(s);
+     input_clear_all();
+     overlay_on_stop(s);
+     s->fujinet_external = 0;
+ }
+ 
++void intvsession_stop(intvsession *s)
++{
++    machine_stop(s);
++    fujinet_stop(s);
++}
++
+ int intvsession_is_running(const intvsession *s)
+ {
+     (void)s;
+     return intv_host_is_running();
+ }
+ 
++void intvsession_fujinet_timing(unsigned *served, unsigned *late)
++{
++    intv_host_fujinet_timing(served, late);
++}
++
+ int intvsession_fujinet_link(const intvsession *s)
+ {
+     (void)s;

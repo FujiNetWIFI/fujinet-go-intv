@@ -1,226 +1,87 @@
-# libintvcore.so -- jzIntv (20200712, FujiNet-patched) + the toolkit-agnostic
-# intvsession core, staged from fujinet-go-intv-desktop by
-# tools/jzintv/build-jzintv-core.sh, plus the Android-native glue that
-# replaces the desktop's SDL3 audio/gamepad/paths/fujinet-runtime backends.
-#
-# jzIntv selects its graphics/sound/event/platform backend entirely by
-# *which files* are compiled -- never #ifdef inside a shared file (see the
-# desktop's core/CMakeLists.txt header comment). This mirrors that file's
-# JZINTV_CORE_SOURCES list exactly, minus core/debugger/** (out of scope for
-# this app -- see the plan) and the WIN32-only pad file.
+# libintv.so -- jzIntv, its FujiNet cartridge and the desktop's session layer (all
+# staged into ../cpp-generated/intv by tools/core/stage-core.sh), plus the Android
+# files here that stand in for the desktop's SDL audio device, SDL gamepads and
+# debugger, and draw the picture.
 
 cmake_minimum_required(VERSION 3.22.1)
-project("intvcore")
+project(intv C CXX)
 
-enable_language(C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-# src/locutus/*.cpp needs >= C++14; C++17 matches the rest of the family
-# (app/build.gradle.kts' externalNativeBuild.cmake.cppFlags).
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# ---- the -O0 trap ----------------------------------------------------------
-# AGP's NDK setup leaves CMAKE_*_FLAGS_DEBUG/RELEASE empty and CACHE vars
-# don't propagate the way a top-level project's own toolchain file would, so
-# without this jzIntv compiles unoptimized and can't hold 60fps on a
-# mid-range phone -- see fujinet-go-msdos/app/src/main/cpp/CMakeLists.txt:40-63,
-# which hit exactly this. Must come before any add_library() below.
-add_compile_options($<$<CONFIG:Debug>:-O2> $<$<CONFIG:Release>:-O3>)
-
-if(ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "armeabi-v7a")
-    set(CMAKE_ANDROID_ARM_MODE ON)
-    set(CMAKE_ANDROID_ARM_NEON ON)
-    # 16K page size support (NDK >= 26).
-    add_link_options(-Wl,-z,max-page-size=16384)
-endif()
+# AGP's debug build is -O0 unless told otherwise, and an unoptimised core
+# makes every timing measured on it worthless. Before any target.
+add_compile_options($<IF:$<CONFIG:Debug>,-O2,-O3>)
+add_link_options(-Wl,-z,max-page-size=16384 -Wl,--gc-sections)
+add_compile_options(-ffunction-sections -fdata-sections -fvisibility=hidden)
 
 set(GEN "${CMAKE_CURRENT_SOURCE_DIR}/../cpp-generated/intv")
-if(NOT EXISTS "${GEN}/jzintv-generated/src/jzintv.c")
-    message(FATAL_ERROR
-        "Staged Intellivision core is missing at ${GEN}. Run "
-        "tools/jzintv/build-jzintv-core.sh (set INTV_DESKTOP_SRC if the "
-        "fujinet-go-intv-desktop checkout is not at ~/Workspace/fujinet-go-intv-desktop).")
+set(CORE "${GEN}/core")
+if(NOT EXISTS "${GEN}/.source-info")
+  message(FATAL_ERROR "${GEN} is not staged: run tools/core/stage-core.sh")
 endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GEN}/.source-info")
 
-set(JZ "${GEN}/jzintv-generated")
+# ---- jzIntv: the desktop's list (core/CMakeLists.txt) ---------------------------
+set(JZ
+  svn_revision.c avi/avi.c event/event.c event/event_tbl.c mem/mem.c cfg/cfg.c cfg/usage.c
+  cfg/mapping.c file/file.c file/elfi.c fujinet/fujibus.c fujinet/fn_sock.c fujinet/fujinet.c
+  fujinet/fujinet_config_rom.c metadata/metadata.c metadata/cfgvar_metadata.c
+  metadata/icarttag_metadata.c metadata/print_metadata.c gif/gif_enc.c gif/lzw_enc.c
+  gfx/palette.c gfx/gfx.c speed/speed.c cp1600/cp1600.c cp1600/op_decode.c cp1600/op_exec.c
+  cp1600/emu_link.c cp1600/op_exec_ext.c cp1600/req_q.c cp1600/tbl/fn_cond_br.c
+  cp1600/tbl/fn_dir_2op.c cp1600/tbl/fn_imm_2op.c cp1600/tbl/fn_impl_1op_a.c
+  cp1600/tbl/fn_impl_1op_b.c cp1600/tbl/fn_ind_2op.c cp1600/tbl/fn_reg_1op.c
+  cp1600/tbl/fn_reg_2op.c cp1600/tbl/fn_rot_1op.c cp1600/tbl/formats.c jlp/jlp.c
+  periph/periph.c minilzo/minilzo.c zlib/deflate.c zlib/adler32.c zlib/trees.c zlib/zutil.c
+  name/name.c name/name_list.c misc/crc32.c misc/crc16.c misc/avl.c misc/ll.c
+  misc/file_crc32.c misc/types.c misc/jzprint.c misc/printer.c lzoe/lzoe.c icart/icart.c
+  icart/icartrom.c icart/icartbin.c icart/icartfile.c icart/icarttag.c
+  icart/icarttag_authors.c icart/icarttag_printer.c ivoice/ivoice.c locutus/locutus.cpp
+  locutus/luigi.cpp locutus/locutus_adapt.cpp locutus/locutus_types.cpp locutus/loc_to_bin.cpp
+  locutus/bin_to_loc.cpp locutus/rom_to_loc.cpp emscripten/web_files.c serializer/serializer.c
+  bincfg/bincfg.c bincfg/bincfg_grmr.tab.c bincfg/bincfg_lex.c bincfg/legacy.c ecs/ecs.c
+  ay8910/ay8910.c demo/demo.c debug/debug.c debug/debug_dasm1600.c util/symtab.c
+  debug/source.c stic/stic.c pads/pads.c pads/pads_cgc.c cheat/cheat.c scale/scale2x.c
+  scale/scale3x.c plat/plat_lib.c plat/gnu_getopt.c plat/plat_gen.c mvi/mvi.c jzintv.c
+  event/event_null.c joy/joy_null.c plat/plat_null.c plat/main_null.c)
+list(TRANSFORM JZ PREPEND "${CORE}/jzintv-generated/src/")
+add_library(jzintv OBJECT ${JZ})
+# its zlib types ptrdiff_t itself, wrongly for 32-bit ARM, except on Termux
+set_source_files_properties(
+  "${CORE}/jzintv-generated/src/zlib/deflate.c" "${CORE}/jzintv-generated/src/zlib/adler32.c"
+  "${CORE}/jzintv-generated/src/zlib/trees.c" "${CORE}/jzintv-generated/src/zlib/zutil.c"
+  PROPERTIES COMPILE_DEFINITIONS __TERMUX__)
+target_compile_definitions(jzintv PUBLIC
+  JZINTV_VERSION_MAJOR=0x00 JZINTV_VERSION_MINOR=0x01 USE_AS_BACKEND USE_SYS_IOCTL)
+# A cartridge it cannot use makes it exit(): only its thread may end (intv_host.c).
+target_compile_definitions(jzintv PRIVATE $<$<COMPILE_LANGUAGE:C>:exit=intv_host_exit>)
+target_include_directories(jzintv PUBLIC
+  "${CORE}/jzintv-generated/src" "${CORE}/jzintv" "${CORE}/include")
+target_include_directories(jzintv PRIVATE "${CORE}/src")
+target_compile_options(jzintv PRIVATE -w)
+set_target_properties(jzintv PROPERTIES CXX_STANDARD 14)
 
-# ---- jzintv_core: the toolkit-agnostic, SDL-free jzIntv core --------------
-set(JZINTV_CORE_SOURCES
-    src/svn_revision.c
-    src/avi/avi.c
-    src/event/event.c
-    src/event/event_tbl.c
-    src/mem/mem.c
-    src/cfg/cfg.c
-    src/cfg/usage.c
-    src/cfg/mapping.c
-    src/file/file.c
-    src/file/elfi.c
-    src/fujinet/fujibus.c
-    src/fujinet/fn_sock.c
-    src/fujinet/fujinet.c
-    src/fujinet/fujinet_config_rom.c
-    src/metadata/metadata.c
-    src/metadata/cfgvar_metadata.c
-    src/metadata/icarttag_metadata.c
-    src/metadata/print_metadata.c
-    src/gif/gif_enc.c
-    src/gif/lzw_enc.c
-    src/gfx/palette.c
-    src/gfx/gfx.c
-    src/speed/speed.c
-    src/cp1600/cp1600.c
-    src/cp1600/op_decode.c
-    src/cp1600/op_exec.c
-    src/cp1600/emu_link.c
-    src/cp1600/op_exec_ext.c
-    src/cp1600/req_q.c
-    src/cp1600/tbl/fn_cond_br.c
-    src/cp1600/tbl/fn_dir_2op.c
-    src/cp1600/tbl/fn_imm_2op.c
-    src/cp1600/tbl/fn_impl_1op_a.c
-    src/cp1600/tbl/fn_impl_1op_b.c
-    src/cp1600/tbl/fn_ind_2op.c
-    src/cp1600/tbl/fn_reg_1op.c
-    src/cp1600/tbl/fn_reg_2op.c
-    src/cp1600/tbl/fn_rot_1op.c
-    src/cp1600/tbl/formats.c
-    src/jlp/jlp.c
-    src/periph/periph.c
-    src/minilzo/minilzo.c
-    src/zlib/deflate.c
-    src/zlib/adler32.c
-    src/zlib/trees.c
-    src/zlib/zutil.c
-    src/name/name.c
-    src/name/name_list.c
-    src/misc/crc32.c
-    src/misc/crc16.c
-    src/misc/avl.c
-    src/misc/ll.c
-    src/misc/file_crc32.c
-    src/misc/types.c
-    src/misc/jzprint.c
-    src/misc/printer.c
-    src/lzoe/lzoe.c
-    src/icart/icart.c
-    src/icart/icartrom.c
-    src/icart/icartbin.c
-    src/icart/icartfile.c
-    src/icart/icarttag.c
-    src/icart/icarttag_authors.c
-    src/icart/icarttag_printer.c
-    src/ivoice/ivoice.c
-    src/locutus/locutus.cpp
-    src/locutus/luigi.cpp
-    src/locutus/locutus_adapt.cpp
-    src/locutus/locutus_types.cpp
-    src/locutus/loc_to_bin.cpp
-    src/locutus/bin_to_loc.cpp
-    src/locutus/rom_to_loc.cpp
-    src/emscripten/web_files.c
-    src/serializer/serializer.c
-    src/bincfg/bincfg.c
-    src/bincfg/bincfg_grmr.tab.c
-    src/bincfg/bincfg_lex.c
-    src/bincfg/legacy.c
-    src/ecs/ecs.c
-    src/ay8910/ay8910.c
-    src/demo/demo.c
-    src/debug/debug.c
-    src/debug/debug_dasm1600.c
-    src/util/symtab.c
-    src/debug/source.c
-    src/stic/stic.c
-    src/pads/pads.c
-    src/pads/pads_cgc.c
-    src/cheat/cheat.c
-    src/scale/scale2x.c
-    src/scale/scale3x.c
-    src/plat/plat_lib.c
-    src/plat/gnu_getopt.c
-    src/plat/plat_gen.c
-    src/mvi/mvi.c
-    # Non-emscripten entry point; SDL-free at the source level (only calls
-    # through the gfx_t/snd_t/event_t/plat_* backend abstractions).
-    src/jzintv.c
-    # ---- the "null" backend combination, same trick as the desktop -------
-    src/event/event_null.c
-    src/joy/joy_null.c
-    src/plat/plat_null.c
-    src/plat/main_null.c
-)
-list(TRANSFORM JZINTV_CORE_SOURCES PREPEND "${JZ}/")
-
-list(APPEND JZINTV_CORE_SOURCES
-    "${GEN}/jzintv/desktop/gfx_desktop.c"
-    "${GEN}/jzintv/desktop/snd_desktop.c"
-    "${GEN}/jzintv/intv_frame.c"
-    "${GEN}/jzintv/intv_audio.c"
-    "${GEN}/jzintv/intv_host.c"
-)
-
-add_library(jzintv_core STATIC ${JZINTV_CORE_SOURCES})
-target_include_directories(jzintv_core PUBLIC
-    "${JZ}/src" "${GEN}/jzintv" "${GEN}/include")
-target_include_directories(jzintv_core PRIVATE "${GEN}/src")
-target_compile_definitions(jzintv_core PUBLIC
-    JZINTV_VERSION_MAJOR=0x00
-    JZINTV_VERSION_MINOR=0x01
-    USE_AS_BACKEND
-    # bionic (like glibc) needs sys/ioctl.h spelled out explicitly for
-    # plat_lib.c's terminal-width probe -- same fix the desktop's
-    # non-WIN32/non-Apple/non-FreeBSD branch applies for Linux.
-    USE_SYS_IOCTL
-)
-target_compile_options(jzintv_core PRIVATE
-    -Wno-unused-parameter -Wno-sign-compare -Wno-unused-but-set-variable)
-target_link_libraries(jzintv_core PUBLIC m)
-
-# ---- system ROMs: empty table unless -DINTV_WITH_ROMS=ON ------------------
-# Gradle sets INTV_WITH_ROMS from the dev-only -PintvRoms=true property (see
-# app/build.gradle.kts); the release build type refuses that property
-# outright, and verifyNoEmbeddedRoms audits the merged release output as a
-# second, independent check. See COMPLIANCE.md.
-option(INTV_WITH_ROMS "Embed exec.bin/grom.bin/ecs.bin (dev builds only)" OFF)
-set(INTV_ROM_DIR_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../assets-generated/intv-roms")
-if(INTV_WITH_ROMS AND EXISTS "${INTV_ROM_DIR_SRC}/exec.bin")
-    file(GLOB INTV_EMBED_ROMS "${INTV_ROM_DIR_SRC}/*.bin")
-else()
-    set(INTV_EMBED_ROMS "")
-endif()
-
-set(INTV_ROMS_C "${CMAKE_CURRENT_BINARY_DIR}/roms_embedded.c")
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-add_custom_command(
-    OUTPUT "${INTV_ROMS_C}"
-    COMMAND "${Python3_EXECUTABLE}"
-            "${GEN}/embed-roms/embed-roms.py"
-            "${INTV_ROMS_C}"
-            --roms ${INTV_EMBED_ROMS}
-    DEPENDS "${GEN}/embed-roms/embed-roms.py" ${INTV_EMBED_ROMS}
-    COMMENT "Embedding Intellivision ROMs (INTV_WITH_ROMS=${INTV_WITH_ROMS})"
-    VERBATIM)
-target_sources(jzintv_core PRIVATE "${INTV_ROMS_C}")
-target_include_directories(jzintv_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-
-# ---- intvcore: the Android-native session core + JNI bridge ---------------
-add_library(intvcore SHARED
-    intv_core.cpp
-    session_runtime.cpp
-    intv_host_android.cpp
-    paths_android.c
-    android_stubs.c
-    fujinet_runtime_android.c
-    fujinet_android.cpp
-    "${GEN}/src/session.c"
-    "${GEN}/src/settings.c"
-    "${GEN}/src/intv_keymap.c"
-    "${GEN}/src/bindings.c"
-    "${GEN}/src/hid_keys.c"
-)
-target_include_directories(intvcore PRIVATE "${GEN}/src" "${GEN}/include" "${GEN}/jzintv")
-target_compile_options(intvcore PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(intvcore PRIVATE jzintv_core log android dl m)
+# ---- the host and the session, less audio_sdl.c, the debugger and the Help.
+# gamepad_sdl.c is compiled over compat/SDL3/.
+find_package(oboe REQUIRED CONFIG)
+set(HOST "${CORE}/jzintv")
+set(SESSION "${CORE}/src")
+add_library(intv SHARED
+  "${HOST}/desktop/gfx_desktop.c" "${HOST}/desktop/snd_desktop.c"
+  "${HOST}/intv_audio.c" "${HOST}/intv_cartid.c" "${HOST}/intv_frame.c" "${HOST}/intv_host.c"
+  "${SESSION}/bindings.c" "${SESSION}/controls.c" "${SESSION}/disc_geom.c"
+  "${SESSION}/fujinet_runtime.c" "${SESSION}/gamepad_sdl.c" "${SESSION}/hid_keys.c"
+  "${SESSION}/input.c" "${SESSION}/intv_keymap.c" "${SESSION}/media.c"
+  "${SESSION}/overlay.c" "${SESSION}/pad_assign.c" "${SESSION}/paths.c" "${SESSION}/roms.c"
+  "${SESSION}/session.c" "${SESSION}/settings.c" "${SESSION}/zipread.c"
+  "${GEN}/generated/roms_embedded.c" "${GEN}/generated/overlays_embedded.c"
+  android_pads.cpp audio_android.cpp debug_none.c display.cpp jni_bridge.cpp)
+target_include_directories(intv PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/audio"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat" "${SESSION}")
+target_link_libraries(intv PRIVATE
+  jzintv oboe::oboe android log EGL GLESv3 z dl m)

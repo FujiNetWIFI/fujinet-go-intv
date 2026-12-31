@@ -22,7 +22,7 @@ app/debug/
 app/src/main/cpp-generated/
 app/src/main/assets-generated/
 app/src/main/jniLibs-generated/
-tools/jzintv/work/
+tools/core/work/
 tools/fujinet/work/
 
 # IntelliJ
@@ -34,6 +34,15 @@ tools/fujinet/work/
 misc.xml
 deploymentTargetDropDown.xml
 render.experimental.xml
+
+# Console ROMs and games: never in the repository
+*.rom
+*.bin
+*.int
+*.itv
+/roms/
+
+__pycache__/
 
 # Keystore files
 *.jks

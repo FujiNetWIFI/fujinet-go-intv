@@ -1,0 +1,244 @@
+diff --git a/core/jzintv-generated/src/fujinet/fn_sock.c b/core/jzintv-generated/src/fujinet/fn_sock.c
+--- a/core/jzintv-generated/src/fujinet/fn_sock.c
++++ b/core/jzintv-generated/src/fujinet/fn_sock.c
+@@ -350,3 +350,28 @@ int fn_sock_connected(const fn_sock_t *const sock)
+ /*  with this program; if not, write to the Free Software Foundation, Inc., */
+ /*  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.             */
+ /* ======================================================================== */
++
++void fn_sock_wait(fn_sock_t *const sock, const int sending, const int usec)
++{
++    fd_set          fds;
++    struct timeval  tv;
++
++    if (sock->fd == FN_SOCK_INVALID || usec <= 0)
++        return;
++
++    FD_ZERO(&fds);
++    FD_SET(sock->fd, &fds);
++    tv.tv_sec  = 0;
++    tv.tv_usec = usec;
++    select((int)sock->fd + 1, sending ? NULL : &fds, sending ? &fds : NULL,
++           NULL, &tv);
++}
++
++int fn_sock_gone(fn_sock_t *const sock)
++{
++    char      probe;
++    const int n = sock->fd == FN_SOCK_INVALID ? 0
++                : (int)recv(sock->fd, &probe, 1, MSG_PEEK);
++
++    return n == 0 || (n < 0 && !fn_sock_would_block());
++}
+diff --git a/core/jzintv-generated/src/fujinet/fn_sock.h b/core/jzintv-generated/src/fujinet/fn_sock.h
+--- a/core/jzintv-generated/src/fujinet/fn_sock.h
++++ b/core/jzintv-generated/src/fujinet/fn_sock.h
+@@ -114,6 +114,12 @@ int fn_sock_connected(const fn_sock_t *const sock);
+ typedef void (*fn_sock_trace_t)(int dir, const uint8_t *buf, size_t len);
+ void fn_sock_set_trace(fn_sock_trace_t cb);
+ 
++/*  Whether the peer has closed the connection.  Takes nothing from it.    */
++int fn_sock_gone(fn_sock_t *sock);
++
++/*  Waits until there is something to receive (or to send), or usec pass.   */
++void fn_sock_wait(fn_sock_t *sock, int sending, int usec);
++
+ #endif /* FN_SOCK_H_ */
+ /* ======================================================================== */
+ /*  This program is free software; you can redistribute it and/or modify    */
+diff --git a/core/jzintv-generated/src/fujinet/fujinet.c b/core/jzintv-generated/src/fujinet/fujinet.c
+--- a/core/jzintv-generated/src/fujinet/fujinet.c
++++ b/core/jzintv-generated/src/fujinet/fujinet.c
+@@ -119,6 +119,59 @@ LOCAL void fujinet_reset(periph_t *const per)
+                                        fn->state != FUJINET_ST_CONNECTING;
+ }
+ 
++/* ======================================================================== */
++/*  FUJINET_POLL      -- The console looks whether its reply is in.         */
++/*                                                                          */
++/*  The machine runs a frame's work in a burst far shorter than the frame   */
++/*  and then sleeps, and the ticks that move a transaction along are 5 ms   */
++/*  of the machine's time apart, so a reply that a real cartridge would     */
++/*  have in a millisecond took a frame or two.  Here the transaction is     */
++/*  carried through at the poll itself, waiting in real time that costs     */
++/*  the console none.  A pushed cartridge is left to the tick: it cannot    */
++/*  be swapped in under the instruction that is reading.                    */
++/* ======================================================================== */
++int fujinet_patience_us = 4000;
++LOCAL unsigned fujinet_served, fujinet_late;
++LOCAL uint32_t fujinet_tick(periph_t *const per, uint32_t len);
++
++void fujinet_timing(unsigned *const served, unsigned *const late)
++{
++    *served = __atomic_exchange_n(&fujinet_served, 0, __ATOMIC_RELAXED);
++    *late   = __atomic_exchange_n(&fujinet_late,   0, __ATOMIC_RELAXED);
++}
++
++LOCAL void fujinet_poll(fujinet_t *const fn)
++{
++    periph_t *const per = AS_PERIPH(fn);
++
++    if (fn->in_poll || per->busy ||
++        fn->ram[OFS(FUJI_MB_SEQ)] == fn->ram[OFS(FUJI_MB_ACKSEQ)] ||
++        fn->state < FUJINET_ST_IDLE || fujinet_patience_us <= 0)
++        return;
++
++    fn->in_poll = 1;
++    if (fn->state == FUJINET_ST_IDLE)
++        fujinet_tick(per, 0);
++    while (fn->state > FUJINET_ST_IDLE && !fn->push_waiting)
++    {
++        const fujinet_state_t was  = fn->state;
++        const size_t          sent = fn->txsent, got = fn->rxlen;
++
++        fujinet_tick(per, 0);
++        if (fn->state != was || fn->txsent != sent || fn->rxlen != got)
++            continue;
++        if (fn->push_waiting || fn->patience_us <= 0)
++            break;
++        {
++            const double before = get_time();
++            fn_sock_wait(&fn->sock, was == FUJINET_ST_SENDING,
++                         fn->patience_us);
++            fn->patience_us -= 1 + (int)((get_time() - before) * 1e6);
++        }
++    }
++    fn->in_poll = 0;
++}
++
+ /* ======================================================================== */
+ /*  FUJINET_READ / PEEK  -- Reads are pure; peek aliases read.              */
+ /* ======================================================================== */
+@@ -134,6 +187,9 @@ LOCAL uint32_t fujinet_read(periph_t *const per, periph_t *req,
+     if (!fn->mailbox_active)
+         return ~0U;
+ 
++    if ((addr & (FUJINET_WINDOW_SIZE - 1)) == OFS(FUJI_MB_ACKSEQ))
++        fujinet_poll(fn);
++
+     return fn->ram[addr & (FUJINET_WINDOW_SIZE - 1)];
+ }
+ 
+@@ -200,6 +256,14 @@ LOCAL void fujinet_finish_txn(fujinet_t *const fn, fb_status_t st,
+                        fn->seq_in_flight, (int)st);
+     }
+ 
++    if (fn->asked_at > 0)
++    {
++        __atomic_fetch_add(&fujinet_served, 1, __ATOMIC_RELAXED);
++        if (get_time() - fn->asked_at > 0.004)
++            __atomic_fetch_add(&fujinet_late, 1, __ATOMIC_RELAXED);
++        fn->asked_at = 0;
++    }
++
+     /*  Single publishing store, written last -- see fuji_mailbox.h.        */
+     fn->ram[OFS(FUJI_MB_ACKSEQ)] = fn->seq_in_flight;
+     fn->state = FUJINET_ST_IDLE;
+@@ -220,10 +284,12 @@ LOCAL void fujinet_fail_link(fujinet_t *const fn, const periph_t *const per)
+     fn_sock_close(&fn->sock);
+     fn->ram[OFS(FUJI_MB_LINK)] = 0;
+     fn->reconnect_at = per->now + FUJINET_MS(FUJINET_RECONNECT_BACKOFF_MS);
+-    fn->state = FUJINET_ST_DISCONNECTED;
+-
+     if (had_txn)
+         fujinet_finish_txn(fn, FB_ENOLINK, NULL);
++
++    /*  After it: finishing a transaction goes to IDLE, and a closed socket */
++    /*  in IDLE is never opened again.                                      */
++    fn->state = FUJINET_ST_DISCONNECTED;
+ }
+ 
+ /* ======================================================================== */
+@@ -283,6 +349,9 @@ LOCAL void fujinet_start_txn(fujinet_t *const fn, const periph_t *const per)
+     }
+ 
+     fn->seq_in_flight = seq;
++    fn->asked_at      = get_time();
++    fn->patience_us   = fujinet_patience_us;
++    fn->push_waiting  = 0;
+     fn->ram[OFS(FUJI_MB_STATUS)] = FUJI_MB_STATUS_BUSY;
+ 
+     if (fn->debug)
+@@ -1311,7 +1380,12 @@ LOCAL uint32_t fujinet_tick(periph_t *const per, uint32_t len)
+ 
+         case FUJINET_ST_IDLE:
+         {
+-            if (fn->ram[OFS(FUJI_MB_SEQ)] != fn->ram[OFS(FUJI_MB_ACKSEQ)])
++            /*  FujiNet can be restarted from its web page: connect again   */
++            /*  before the console asks, or its request would be the one    */
++            /*  that finds out.                                             */
++            if (fn_sock_gone(&fn->sock))
++                fujinet_fail_link(fn, per);
++            else if (fn->ram[OFS(FUJI_MB_SEQ)] != fn->ram[OFS(FUJI_MB_ACKSEQ)])
+                 fujinet_start_txn(fn, per);
+             break;
+         }
+@@ -1347,6 +1421,19 @@ LOCAL uint32_t fujinet_tick(periph_t *const per, uint32_t len)
+         {
+             fb_reply_t reply;
+ 
++            /*  A frame that fujinet_poll() read and left for us.           */
++            if (fn->push_waiting)
++            {
++                if (fn->in_poll)
++                    break;
++                fn->push_waiting = 0;
++                fujinet_handle_dbc_frame(fn, &fn->push);
++                fn->rxlen    = 0;
++                fn->seen_end = 0;
++                fn->deadline = per->now + FUJINET_MS(FUJINET_MOUNT_TIMEOUT_MS);
++                break;
++            }
++
+             if (per->now >= fn->deadline)
+             {
+                 fujinet_finish_txn(fn, FB_ETIMEOUT, NULL);
+@@ -1423,6 +1510,12 @@ LOCAL uint32_t fujinet_tick(periph_t *const per, uint32_t len)
+             /*  all proves the link is alive and busy, not stalled).       */
+             if (reply.device == FUJI_DEVICEID_DBC)
+             {
++                if (fn->in_poll)
++                {
++                    fn->push         = reply;
++                    fn->push_waiting = 1;
++                    break;
++                }
+                 fujinet_handle_dbc_frame(fn, &reply);
+                 fn->rxlen    = 0;
+                 fn->seen_end = 0;
+diff --git a/core/jzintv-generated/src/fujinet/fujinet.h b/core/jzintv-generated/src/fujinet/fujinet.h
+--- a/core/jzintv-generated/src/fujinet/fujinet.h
++++ b/core/jzintv-generated/src/fujinet/fujinet.h
+@@ -28,6 +28,7 @@
+ 
+ #include "fujinet/fuji_mailbox.h"
+ #include "fujinet/fn_sock.h"
++#include "fujinet/fujibus.h"
+ 
+ /* ======================================================================== */
+ /*  FUJINET_STATE_T  -- Connection / transaction state machine states       */
+@@ -168,8 +169,24 @@ typedef struct fujinet_t
+     /*  session restart (fujinet_init), matching the power-cycle watchdog  */
+     /*  on real hardware.                                                 */
+     int       mailbox_active;
++
++    /*  Waiting for the reply in the console's own poll of ACKSEQ: see      */
++    /*  fujinet_poll() in fujinet.c.                                        */
++    int             in_poll;       /* 1 inside it                           */
++    int             push_waiting;  /* rxbuf holds a parsed DBC frame that   */
++    fb_reply_t      push;          /* only fujinet_tick() may act on        */
++    int             patience_us;   /* what this request has left            */
++    double          asked_at;      /* get_time() of the request; 0: none    */
+ } fujinet_t;
+ 
++/*  The most the console's polls wait for one reply, in real time.  Any     */
++/*  thread, before or while the machine runs.                               */
++extern int fujinet_patience_us;
++
++/*  Since the last call: replies, and how many of them came more than 4 ms  */
++/*  after the request.  Any thread.                                         */
++void fujinet_timing(unsigned *served, unsigned *late);
++
+ /* ======================================================================== */
+ /*  FUJINET_INIT     -- Sets up the FujiNet mailbox peripheral.             */
+ /* ======================================================================== */

@@ -1,75 +1,84 @@
 package online.fujinet.go.intv
 
 import android.content.Context
-import android.content.res.AssetManager
 import java.io.File
-import online.fujinet.go.intv.settings.RomStore
+import online.fujinet.go.intv.core.Native
 
 /**
- * Stages the bundled runtime trees from APK assets into the writable
- * directory tree the native layer reads/mutates:
+ * Puts FujiNet's files where the native side expects them, under
+ * filesDir/intv/fujinet, where version 1 had them too:
  *
- *   assets/fujinet/{fnconfig.ini, data/, SD/} -> <filesDir>/intv/fujinet
- *   assets/intv-roms/{exec,grom,ecs}.bin       -> <filesDir>/intv/roms
- *     (dev builds only, -PintvRoms=true -- see app/build.gradle.kts and
- *     COMPLIANCE.md; the asset dir is simply absent in a release build)
+ *  - data/ belongs to the app: a new version replaces it whole, or an update
+ *    would run new firmware on old web pages.
+ *  - fnconfig.ini and SD/ belong to the user: only what is missing is added.
  *
- * <filesDir>/intv is passed to EmulatorNative.nativeStartSession as both
- * config_dir and data_dir; paths_android.c's paths_init derives roms/,
- * fujinet/ and settings.ini from it, so this directory layout is not
- * arbitrary -- it must match that derivation exactly.
+ * A device that loses power while fnconfig.ini is written can be left with an
+ * empty or a cut one. Without its [BOIP] section FujiNet waits on a serial port
+ * and the console never reaches it, so that section is put back.
  */
 class RuntimeInstaller(private val context: Context) {
 
-    data class Paths(
-        val filesDir: String,
-        val romsDir: String,
-        val cartsDir: String,
-    )
-
-    fun install(): Paths {
+    fun install(): File {
         val root = File(context.filesDir, "intv")
-        val fujinetRoot = File(root, "fujinet")
-        if (!File(fujinetRoot, "fnconfig.ini").exists()) {
-            copyAssetDir("fujinet", fujinetRoot)
-        }
+        val fujinet = File(root, "fujinet")
+        val config = File(fujinet, "fnconfig.ini")
+        if (config.isFile) repaired(config.readText())?.let { if (it.isEmpty()) config.delete() else config.writeText(it) }
+        val stamp = File(fujinet, ".installed")
+        @Suppress("DEPRECATION")
+        val version = context.packageManager.getPackageInfo(context.packageName, 0)
+            .let { "${it.versionName} ${it.lastUpdateTime} ${BuildConfig.FUJINET_COMMIT}" }
+        if (config.isFile && stamp.isFile && stamp.readText() == version) return root
 
-        // RomStore.romsDir() stages exec.bin/grom.bin/ecs.bin from
-        // assets/intv-roms (dev-only, -PintvRoms=true builds) as a side
-        // effect of computing the path -- see its stageEmbeddedRoms() for why
-        // that has to happen there rather than here.
-        val romsDir = RomStore.romsDir(context)
-
-        val cartsDir = File(root, "carts").apply { mkdirs() }
-
-        return Paths(
-            filesDir = root.absolutePath,
-            romsDir = romsDir.absolutePath,
-            cartsDir = cartsDir.absolutePath,
-        )
+        val data = File(fujinet, "data")
+        val fresh = File(fujinet, "data.new")
+        fresh.deleteRecursively()
+        copy("fujinet/data", fresh, replace = true)
+        data.deleteRecursively()
+        check(fresh.renameTo(data)) { "cannot install FujiNet's files" }
+        copy("fujinet/fnconfig.ini", config, replace = false)
+        File(fujinet, "SD").mkdirs()
+        stamp.writeText(version)
+        return root
     }
 
-    private fun copyAssetDir(assetPath: String, dest: File) {
-        val assets: AssetManager = context.assets
-        val entries = try {
-            assets.list(assetPath) ?: emptyArray()
-        } catch (_: Exception) {
-            emptyArray()
+    private fun copy(asset: String, dest: File, replace: Boolean) {
+        val children = context.assets.list(asset).orEmpty()
+        if (children.isNotEmpty()) {
+            dest.mkdirs()
+            children.forEach { copy("$asset/$it", File(dest, it), replace) }
+        } else if (replace || !dest.exists()) {
+            // An empty directory looks like a missing file here, and packages
+            // hold none: anything else that fails is a real fault.
+            val input = try { context.assets.open(asset) } catch (_: java.io.FileNotFoundException) { return }
+            dest.parentFile?.mkdirs()
+            input.use { from -> dest.outputStream().use { from.copyTo(it); if (asset.endsWith(".ini")) it.fd.sync() } }
         }
-        if (entries.isEmpty()) {
-            try {
-                dest.parentFile?.mkdirs()
-                assets.open(assetPath).use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
-                }
-            } catch (_: Exception) {
-                // Absent asset; skip silently.
-            }
-            return
+    }
+
+    /** What version 1 kept in Android's own preferences; after [Native.create]. */
+    fun migrateSettings() {
+        if (Native.getInt("migrated", 0) != 0) return
+        val old = context.getSharedPreferences("fujiintv", Context.MODE_PRIVATE).all
+        for ((key, value) in migrated(old) { File(it).isFile })
+            if (value is Int) Native.setInt(key, value) else Native.setStr(key, value as String)
+        Native.setInt("migrated", 1)
+        Native.flush()
+    }
+
+    companion object {
+        /** Null when nothing is wrong with it, "" when nothing of it is left. */
+        fun repaired(config: String): String? = when {
+            "[BOIP]" in config -> null
+            "[" !in config -> ""
+            else -> config.trimEnd() + "\n\n[BOIP]\nenabled=1\nhost=127.0.0.1\nport=65503\n"
         }
-        dest.mkdirs()
-        for (entry in entries) {
-            copyAssetDir("$assetPath/$entry", File(dest, entry))
+
+        /** Version 1's settings in this one's words: a name to a number or a text. */
+        fun migrated(old: Map<String, *>, exists: (String) -> Boolean): Map<String, Any> = buildMap {
+            for (key in listOf("ecs", "ivoice")) (old[key] as? Int)?.takeIf { it in 0..2 }?.let { put(key, it) }
+            (old["video_standard"] as? Int)?.takeIf { it in 0..1 }?.let { put("video_standard", it) }
+            (old["haptics"] as? Boolean)?.let { put("touch_haptics", if (it) 1 else 0) }
+            (old["cart_path"] as? String)?.takeIf { it.isNotEmpty() && exists(it) }?.let { put("cart", it) }
         }
     }
 }

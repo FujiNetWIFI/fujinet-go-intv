@@ -31,6 +31,7 @@ std::condition_variable g_setup_condition;
 std::thread g_runtime_thread;
 std::string g_last_error;
 bool g_running = false;
+bool g_stop_asked = false;
 bool g_setup_complete = false;
 bool g_setup_failed = false;
 std::mutex g_audio_mutex;
@@ -488,6 +489,12 @@ extern "C" bool fujinet_android_start_runtime(
     if (g_running) {
         return true;
     }
+    // A runtime that ended by itself (the web page's restart) left its thread
+    // to be joined; assigning over it would end the process.
+    if (g_runtime_thread.joinable()) {
+        g_runtime_thread.join();
+    }
+    g_stop_asked = false;
     if (runtimeRootPath == nullptr || configPath == nullptr || sdPath == nullptr) {
         set_last_error_locked("FujiNet runtime arguments were missing");
         return false;
@@ -529,10 +536,9 @@ extern "C" bool fujinet_android_start_runtime(
                 config,
                 "-s",
                 sd,
-                // Web admin UI: bind all interfaces on a fixed port the app's
-                // WebView (FujiNetWebViewActivity) points at on loopback.
+                // The web admin UI, on loopback as in the desktop app.
                 "-u",
-                "0.0.0.0:8057",
+                "127.0.0.1:64003",
             };
             std::vector<char*> argv;
             argv.reserve(argsStorage.size());
@@ -603,6 +609,7 @@ extern "C" void fujinet_android_stop_runtime() {
         if (!g_running && !g_runtime_thread.joinable()) {
             return;
         }
+        g_stop_asked = true;
         fnSystem.request_for_shutdown();
         runtimeThread = std::move(g_runtime_thread);
     }
@@ -628,4 +635,16 @@ extern "C" const char* fujinet_android_last_error_message() {
         return nullptr;
     }
     return g_last_error.c_str();
+}
+
+extern "C" int fujinet_android_is_running() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_running ? 1 : 0;
+}
+
+// Why it is not running: 75, the firmware's EXIT_AND_RESTART, when it stopped
+// itself (SystemManager::reboot), 0 when the app stopped it.
+extern "C" int fujinet_android_exit_code() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_stop_asked ? 0 : 75;
 }

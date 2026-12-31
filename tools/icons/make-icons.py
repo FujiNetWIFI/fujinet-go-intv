@@ -11,8 +11,7 @@ colour.
 
 Background is dark green (#1e4912), the same colour fujinet-go-intv-desktop
 uses (tools/icons/make-icons.py there), per the explicit user request that
-this Android app share it and also use it as the in-app UI accent colour
-(see app/src/main/java/online/fujinet/go/intv/ui/theme/Theme.kt). Composite
+this Android app share it. Composite
 parameters (rounded-square mask, corner radius, foreground zoom, output
 sizes) match the desktop script and the sibling Android apps' own generators.
 

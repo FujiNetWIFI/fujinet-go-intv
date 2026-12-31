@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.0.0
+
+The app is new inside: the desktop app's core and features, except its debugger, with
+the controls and pages of the newer FujiNet Go apps. It installs over 1.0.14 and keeps
+your ROMs, cartridges, ECS, Intellivoice, NTSC/PAL and vibration settings, and FujiNet's
+hosts and SD files.
+
+### Added
+- **The Intellivision II hand controller**: a sixteen-way disc, the keypad and the side
+  buttons, used together by several fingers. Either side, swapped if you like, kept for
+  each game; both controllers on a tablet.
+- **Keypad overlay cards**, 203 of them, over the keypad when the game is recognized, or
+  picked by hand, or off.
+- **The ECS keyboard** with all its 48 keys, several at once, and SHIFT and CTL that hold.
+- **Gamepads, keyboards and TV remotes**, with a page to map them, for two players, and a
+  keypad and an ECS keyboard on the screen for a remote.
+- **ROMs by any name**, one, many or a `.zip`: the app knows each by what is in it.
+- Cartridges opened directly, from a `.zip` as well, or imported to FujiNet's SD folder.
+- An external FujiNet, FujiNet's log, and built-in Help.
+- On a TV with no file picker, files are taken from the app's own folder.
+
+### Changed
+- The picture is drawn on the GPU and paced by the display, the controls are read just
+  before each frame, and sound goes out on Android's low-latency path.
+- The cartridge answers a FujiNet request within the frame, where the FujiNet is that
+  quick.
+- The core is the desktop app's 0.22.1, and FujiNet's firmware is at a fixed version.
+- FujiNet's web page is on the device alone. It was open to the network, on port 8057.
+
+### Fixed
+- Restart on FujiNet's web page works, and the console connects again after it.
+- Hosts can be edited on the web page, with a TV remote as well, and the edits are kept.
+- An emptied FujiNet configuration file is repaired at the start.
+- A bad `.cfg` file no longer ends the app.
+
 ## 1.0.14
 
 ### Fixed

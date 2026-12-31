@@ -1,40 +1,23 @@
 #!/usr/bin/env bash
 #
-# Build the FujiNet Intellivision runtime as a shared library (libfujinet.so)
-# plus its default runtime assets (fnconfig.ini / data / SD) for the Android
-# app.
+# Build the FujiNet runtime for the Android app: libfujinet.so for each ABI,
+# plus its runtime assets (fnconfig.ini, data, SD).
 #
-# Adapted from fujinet-go-msx's tools/fujinet/build-fujinet.sh (itself
-# adapted from fujinet-go-apple2's). Differences:
-#   * Source is the user's LOCAL fujinet-firmware checkout (not a target-
-#     specific fork) -- fujinet-go-intv-desktop's own FujiNet build
-#     (cmake/FujiNetRuntime.cmake) also builds from third_party/fujinet-
-#     firmware, pinned at commit c68e863034737611415ca568c3ea4607a2220c7e
-#     (tcp-protocol-disable-nagle, which is master plus the TCP_NODELAY
-#     commit) -- so this is the same source tree,
-#     not a different one. Note the asymmetry: the desktop pins a commit and
-#     this script takes whatever the checkout is on, so the two agree only
-#     when the local checkout sits on that pin. Keep this comment moving with
-#     FUJINET_COMMIT in the desktop's cmake/Dependencies.cmake; it is the only
-#     record here of which firmware a build was cut from.
-#   * The PC build targets RS232 (build.sh -cp RS232), the same target the
-#     desktop app uses: jzIntv's fujibus device (src/fujinet/fn_sock.c in the
-#     staged jzIntv tree, patched in by jzintv-fujinet.patch) rides a
-#     BoIP TCP client, and RS232's Becker-style BoIP channel *listens* by
-#     default -- exactly the direction the emulator needs.
-#   * fnconfig.ini is forced to [BOIP] enabled=1 host=127.0.0.1 port=65503,
-#     matching INTVSESSION_BOIP_PORT (core/include/intvsession.h) so the
-#     Android build agrees with the desktop app's own port, and collides
-#     with nothing else in the family's port table (see README.md).
-#   * The web admin UI binds 0.0.0.0:8057 (support/fujinet_android_entry.cpp),
-#     which the app's FujiNet tab (FujiNetWebViewActivity) opens on loopback.
+# The firmware is a clone of its own, made here and pinned to a commit of the
+# firmware's master (FUJINET_COMMIT). FUJINET_SRC=/path builds a working checkout
+# instead.
 #
-# In-process Android adaptations (SHARED target, the
-# fujinet_android_entry.cpp wrapper, fnSystem.clear_shutdown_request(), a
-# reboot()/exit() guard, mbedTLS for Android, expat-from-source, termios/
-# libssh fixes) are applied as text transforms to the staged copy -- the same
-# fujinet-pc codebase every family member's build-fujinet.sh patches, so the
-# transforms are shared verbatim.
+# The target is RS232, the same as the desktop's: jzIntv's FujiNet
+# cartridge dials the runtime's BoIP listener on 127.0.0.1:65503, and the web
+# admin UI is on 127.0.0.1:64003.
+#
+# The staged copy is adapted for a library that lives in the app's process (a
+# shared library with an entry wrapper, no exit(), absolute data paths, bionic
+# fixes) by text transforms; a transform whose anchor is gone stops the build.
+#
+# Every ABI has its own staged tree under work/, so they build side by side.
+#   FN_JOBS=n         compiler jobs for each ABI (default 8)
+#   FN_PATCH_ONLY=1   stage and patch, but do not build
 
 set -euo pipefail
 
@@ -42,15 +25,17 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 PROJECT_ROOT=$(cd -- "${SCRIPT_DIR}/../.." &>/dev/null && pwd)
 SUPPORT_DIR="${SCRIPT_DIR}/support"
 WORK_ROOT="${SCRIPT_DIR}/work"
-CLONE_DIR="${WORK_ROOT}/fujinet-firmware"
+CLONE_DIR=""   # work/stage-<abi>, set for each ABI
 GENERATED_ASSET_ROOT="${PROJECT_ROOT}/app/src/main/assets-generated/fujinet"
 GENERATED_JNI_ROOT="${PROJECT_ROOT}/app/src/main/jniLibs-generated"
 
-# Local fujinet-firmware checkout (override with FUJINET_SRC=/path ...).
-FUJINET_SRC="${FUJINET_SRC:-${HOME}/Workspace/fujinet-firmware}"
+FUJINET_URL="https://github.com/FujiNetWIFI/fujinet-firmware.git"
+FUJINET_COMMIT="4c73a6ef7e179a3a1c71af7bc3b90f205f9035f1"
+FUJINET_PINNED_DIR="${WORK_ROOT}/fujinet-firmware"
+FUJINET_SRC="${FUJINET_SRC:-}"
+NDK_VERSION="29.0.14206865"   # as in app/build.gradle.kts
 PC_TARGET="RS232"
 BOIP_PORT=65503
-WEBUI_PORT=8057
 
 MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls.git"
 MBEDTLS_TAG="mbedtls-3.6.5"
@@ -70,7 +55,7 @@ usage() {
     cat <<'EOF'
 Usage: bash tools/fujinet/build-fujinet.sh (--all-abis | --abi <abi> [--abi <abi> ...]) [--refresh]
 
-Builds the FujiNet Intv Android runtime from the local fujinet-firmware checkout.
+Builds the FujiNet runtime for the Android app from the pinned fujinet-firmware.
 EOF
 }
 
@@ -118,35 +103,43 @@ read_sdk_dir() {
     fail "ANDROID_SDK_ROOT is not set and sdk.dir is missing from local.properties"
 }
 
-find_latest_ndk() {
-    local sdk_dir="$1" ndk_root="${sdk_dir}/ndk" candidate
-    [[ -d "${ndk_root}" ]] || return 1
-    while IFS= read -r candidate; do
-        if [[ -f "${ndk_root}/${candidate}/build/cmake/android.toolchain.cmake" ]]; then
-            printf '%s\n' "${ndk_root}/${candidate}"
-            return 0
-        fi
-    done < <(find "${ndk_root}" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -Vr)
-    return 1
+# The pinned NDK from the SDK. The ANDROID_NDK* variables are not used: on Arch
+# they name /opt/android-ndk, which follows the distribution's latest release.
+resolve_ndk_dir() {
+    local ndk_dir="${FN_NDK_DIR:-$(read_sdk_dir)/ndk/${NDK_VERSION}}"
+    [[ -f "${ndk_dir}/build/cmake/android.toolchain.cmake" ]] || fail \
+        "NDK ${NDK_VERSION} not found at ${ndk_dir} (sdkmanager 'ndk;${NDK_VERSION}')"
+    printf '%s\n' "${ndk_dir}"
 }
 
-resolve_ndk_dir() {
-    if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then printf '%s\n' "${ANDROID_NDK_HOME}"; return; fi
-    if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then printf '%s\n' "${ANDROID_NDK_ROOT}"; return; fi
-    local local_properties="${PROJECT_ROOT}/local.properties" ndk_dir
-    if [[ -f "${local_properties}" ]]; then
-        ndk_dir=$(sed -n 's/^ndk.dir=//p' "${local_properties}" | tail -n 1)
-        [[ -n "${ndk_dir}" ]] && { printf '%s\n' "${ndk_dir}"; return; }
+provide_firmware() {
+    if [[ -n "${FUJINET_SRC}" ]]; then
+        [[ -f "${FUJINET_SRC}/build.sh" ]] || fail "no fujinet-firmware at FUJINET_SRC=${FUJINET_SRC}"
+        return
     fi
-    if ndk_dir=$(find_latest_ndk "$(read_sdk_dir)"); then printf '%s\n' "${ndk_dir}"; return; fi
-    [[ -f "/opt/android-ndk/build/cmake/android.toolchain.cmake" ]] && { printf '%s\n' "/opt/android-ndk"; return; }
-    fail "Unable to locate an Android NDK (set ANDROID_NDK_HOME or ndk.dir)"
+    FUJINET_SRC="${FUJINET_PINNED_DIR}"
+    if [[ ! -d "${FUJINET_SRC}/.git" ]]; then
+        git clone --filter=blob:none --no-checkout "${FUJINET_URL}" "${FUJINET_SRC}"
+    fi
+    if [[ "$(git -C "${FUJINET_SRC}" rev-parse HEAD)" != "${FUJINET_COMMIT}" \
+          || ! -f "${FUJINET_SRC}/build.sh" ]]; then
+        git -C "${FUJINET_SRC}" cat-file -e "${FUJINET_COMMIT}^{commit}" 2>/dev/null \
+            || git -C "${FUJINET_SRC}" fetch --filter=blob:none origin "${FUJINET_COMMIT}"
+        git -C "${FUJINET_SRC}" -c advice.detachedHead=false checkout "${FUJINET_COMMIT}"
+    fi
+}
+
+# The staged copy has no .git; without this, git would describe the app's own
+# repository around it.
+export_firmware_version() {
+    FUJINET_BUILD_DESCRIBE="$(git -C "${FUJINET_SRC}" describe --always HEAD 2>/dev/null || true)"
+    FUJINET_BUILD_SHA="$(git -C "${FUJINET_SRC}" rev-parse HEAD 2>/dev/null || true)"
+    FUJINET_BUILD_DIRTY=0
+    [[ -z "$(git -C "${FUJINET_SRC}" status --porcelain 2>/dev/null)" ]] || FUJINET_BUILD_DIRTY=1
+    export FUJINET_BUILD_DESCRIBE FUJINET_BUILD_SHA FUJINET_BUILD_DIRTY
 }
 
 stage_local_source() {
-    [[ -d "${FUJINET_SRC}" ]] || fail "fujinet-firmware source not found at ${FUJINET_SRC} (set FUJINET_SRC)"
-    [[ -f "${FUJINET_SRC}/build.sh" ]] || fail "build.sh missing under ${FUJINET_SRC}"
-
     rm -rf "${CLONE_DIR}"
     mkdir -p "${WORK_ROOT}"
     rsync -a --delete \
@@ -179,17 +172,14 @@ def patch(rel, transforms, required=True):
         text = text.replace(old, new, count)
     p.write_text(text)
 
-# --- lib/config/fnConfig.h: BOIP default port -> INTVSESSION_BOIP_PORT ----
-# The generic "#else" default (1985, the Apple dev-relay port) is not what
-# jzIntv's fujibus device connects to -- move it to 65503 so the default
-# used when fnconfig.ini has no/empty [BOIP] port agrees with the desktop
-# app's own INTVSESSION_BOIP_PORT (core/include/intvsession.h).
+# --- lib/config/fnConfig.h: the default BOIP port ---------------------------
+# Used when fnconfig.ini has no [BOIP] port (the firmware saves the port only
+# when it differs from this default), so it has to be INTVSESSION_BOIP_PORT.
 patch("lib/config/fnConfig.h", [
     (
         "// Dev relay over network, used by Apple\n"
         "#  define CONFIG_DEFAULT_BOIP_PORT 1985",
-        f"// Intv (FujiNet Go): matches INTVSESSION_BOIP_PORT, so jzIntv's\n"
-        f"// --fujinet default agrees with this runtime's default.\n"
+        f"// FujiNet Go INTV: INTVSESSION_BOIP_PORT\n"
         f"#  define CONFIG_DEFAULT_BOIP_PORT {boip_port}",
     ),
 ])
@@ -240,18 +230,37 @@ patch("build.sh", [
         '    cmake "$GEN_CMD" .. "${CMAKE_EXTRA_ARGS[@]}" -DFUJINET_TARGET=$PC_TARGET -DCMAKE_BUILD_TYPE=$BUILD_TYPE "$@"\n',
     ),
     (
-        '        pip install platformio || exit 1\n',
-        '        pip install platformio pyyaml jinja2 || exit 1\n',
+        # PC_BUILD is never set in build.sh; a PC build does not need PlatformIO
+        'if [ -z "${PC_BUILD}" ] ; then\n',
+        'if [ -z "${PC_TARGET}" ] ; then\n',
     ),
     (
-        '  # run unit tests\n  ctest -V --progress\n',
-        '  # run unit tests (skip for Android cross-builds: target-arch binaries)\n'
-        '  if [ -z "${ANDROID_ABI}" ] ; then ctest -V --progress ; else echo "Skipping unit tests (Android cross-build)" ; true ; fi\n',
+        # let the host's pyyaml and jinja2 satisfy the prerequisite check
+        '        ${PYTHON} -m venv "${VENV_ROOT}" || exit 1\n',
+        '        ${PYTHON} -m venv --system-site-packages "${VENV_ROOT}" || exit 1\n',
     ),
 ])
 
 # --- fujinet_pc.cmake: SHARED target, mbedTLS, expat, dist ----------------
+patch("CMakeLists.txt", [
+    (
+        '    enable_testing()\n'
+        '    add_subdirectory(tests)\n',
+        '    if(NOT FUJINET_ANDROID)\n'
+        '        enable_testing()\n'
+        '        add_subdirectory(tests)\n'
+        '    endif()\n',
+    ),
+])
 patch("fujinet_pc.cmake", [
+    (
+        # NDK clang warns that libssh's -fstack-clash-protection is unused on
+        # armeabi-v7a, which -Werror turns into a failure.
+        'add_compile_options(-Werror)\n',
+        'if(NOT FUJINET_ANDROID)\n'
+        '    add_compile_options(-Werror)\n'
+        'endif()\n',
+    ),
     (
         'add_executable(fujinet ${SOURCES})\n',
         'if(FUJINET_ANDROID)\n'
@@ -304,6 +313,9 @@ patch("lib/hardware/fnSystem.cpp", [
         'void SystemManager::clear_shutdown_request()\n'
         '{\n'
         '    _shutdown_requests = 0;\n'
+        # the web page's Restart sets this timer; the next run is in the same
+        # process and would find it long past, and restart for ever
+        '    _reboot_at = 0;\n'
         '}\n',
     ),
     (
@@ -322,6 +334,15 @@ patch("lib/hardware/fnSystem.cpp", [
         '        // FN will be restarted if ended with EXIT_AND_RESTART (75)\n'
         '        exit(_reboot_code);\n'
         '#endif\n',
+    ),
+])
+
+# --- The web page's host edit is kept only until FujiNet restarts ----------
+patch("lib/http/mgHttpService.cpp", [
+    (
+        '    SYSTEM_BUS.theFuji->set_slot_hostname(atoi(hostslot), hostname);\n',
+        '    SYSTEM_BUS.theFuji->set_slot_hostname(atoi(hostslot), hostname);\n'
+        '    Config.save();\n',
     ),
 ])
 
@@ -410,6 +431,63 @@ patch("lib/http/mgHttpClient.cpp", [
     ),
 ])
 
+# --- version_common.py: work without git, and take the version from the
+# --- environment (export_firmware_version) ------------------------------------
+patch("version_common.py", [
+    (
+        'import re\n'
+        'import subprocess\n',
+        'import os\n'
+        'import re\n'
+        'import subprocess\n',
+    ),
+    (
+        'def run_command(cmd):\n'
+        '  return subprocess.check_output(cmd, universal_newlines=True).strip()\n',
+        'def run_command(cmd):\n'
+        '  return subprocess.check_output(cmd, universal_newlines=True).strip()\n'
+        '\n'
+        'def _try_command(cmd, default=""):\n'
+        '  """git-optional variant: the Android build\n'
+        '  compiles a staged copy of this tree that has no git metadata."""\n'
+        '  try:\n'
+        '    return run_command(cmd)\n'
+        '  except (FileNotFoundError, subprocess.CalledProcessError):\n'
+        '    return default\n',
+    ),
+    (
+        '  files = run_command(["git", "diff", "--name-only"]).split("\\n")\n',
+        '  # Without .git here, plain git would answer for whatever repository\n'
+        '  # encloses the staged tree; the caller reports the real state.\n'
+        '  dirty = os.environ.get("FUJINET_BUILD_DIRTY")\n'
+        '  if dirty is not None:\n'
+        '    return ["(source checkout)"] if dirty == "1" else []\n'
+        '  files = _try_command(["git", "diff", "--name-only"]).split("\\n")\n',
+    ),
+    (
+        '  """raw output of `git describe --always HEAD`"""\n'
+        '  return run_command(["git", "describe", "--always", "HEAD"])\n',
+        '  """raw output of `git describe --always HEAD`"""\n'
+        '  env = os.environ.get("FUJINET_BUILD_DESCRIBE")\n'
+        '  if env:\n'
+        '    return env\n'
+        '  # "0000000" parses as the no-reachable-tag case rather than\n'
+        '  # dropping an unparsable string into the version string.\n'
+        '  return _try_command(["git", "describe", "--always", "HEAD"],\n'
+        '                      "0000000")\n',
+    ),
+    (
+        'def get_commit_sha(short=False):\n'
+        '  cmd = ["git", "rev-parse", "HEAD"]\n',
+        'def get_commit_sha(short=False):\n'
+        '  env = os.environ.get("FUJINET_BUILD_SHA")\n'
+        '  if env:\n'
+        '    return env[:7] if short else env\n'
+        '  cmd = ["git", "rev-parse", "HEAD"]\n',
+    ),
+])
+
+
 # --- Drop in the Android entry-point wrapper ------------------------------
 android_dir = clone_dir / "android"
 android_dir.mkdir(exist_ok=True)
@@ -473,9 +551,6 @@ build_mbedtls() {
         return
     fi
 
-    prepare_mbedtls_source
-    configure_mbedtls_for_android
-
     rm -rf "${mbedtls_build_dir}" "${mbedtls_install_dir}"
     mkdir -p "${MBEDTLS_BUILD_ROOT}" "${MBEDTLS_INSTALL_ROOT}"
 
@@ -496,14 +571,13 @@ build_mbedtls() {
         -DLINK_WITH_PTHREAD=ON \
         -DDISABLE_PACKAGE_CONFIG_AND_INSTALL=OFF
 
-    cmake --build "${mbedtls_build_dir}" --target install --parallel
+    cmake --build "${mbedtls_build_dir}" --target install
     [[ -f "${mbedtls_install_dir}/lib/libmbedtls.a" ]] || fail "Expected libmbedtls.a under ${mbedtls_install_dir}/lib"
     export MBEDTLS_ROOT_DIR="${mbedtls_install_dir}"
 }
 
 force_boip_config() {
-    # Ensure the runtime's FujiBusPacket-over-BoIP endpoint is the loopback
-    # listener jzIntv's --fujinet connects out to.
+    # The listener the cartridge dials.
     python3 - "${GENERATED_ASSET_ROOT}/fnconfig.ini" "${BOIP_PORT}" <<'PY'
 from pathlib import Path
 import sys, re
@@ -545,7 +619,7 @@ copy_shared_outputs() {
         cp "${dist_dir}/fnconfig.ini" "${GENERATED_ASSET_ROOT}/fnconfig.ini"
     fi
     force_boip_config
-    printf '%s (%s)\n' "${PC_TARGET}" "$(git -C "${FUJINET_SRC}" rev-parse --short HEAD 2>/dev/null || echo local)" \
+    printf '%s (%s)\n' "${PC_TARGET}" "$(git -C "${FUJINET_SRC}" rev-parse --short=9 HEAD 2>/dev/null || echo local)" \
         > "${GENERATED_ASSET_ROOT}/upstream-commit.txt"
 }
 
@@ -561,6 +635,8 @@ build_fujinet_for_abi() {
     local abi="$1"
     rm -rf "${CLONE_DIR}/build"
     export ANDROID_NDK_HOME="${NDK_DIR}"
+    export FUJINET_SKIP_TESTS=1
+    export CMAKE_BUILD_PARALLEL_LEVEL="${FN_JOBS:-8}"
     export ANDROID_ABI="${abi}"
     export ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-26}"
     ANDROID_ABI_VALUE="${abi}"
@@ -595,35 +671,58 @@ TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake"
 [[ -f "${TOOLCHAIN_FILE}" ]] || fail "Android toolchain file not found at ${TOOLCHAIN_FILE}"
 
 mkdir -p "${WORK_ROOT}"
-stage_local_source
-rm -rf "${CLONE_DIR}/build"
-apply_android_patches
-apply_local_patch_files
+provide_firmware
+export_firmware_version
 
-# Dev affordance: stage + patch only, to validate the source transforms
-# without running the (slow) cross-compile.
+need_mbedtls=0
+for abi in "${ANDROID_ABIS_TO_BUILD[@]}"; do
+    [[ -f "${MBEDTLS_INSTALL_ROOT}/${abi}/lib/libmbedcrypto.a" ]] || need_mbedtls=1
+done
+if [[ "${FN_PATCH_ONLY:-0}" -ne 1 && ( "${REFRESH_CLONE}" -eq 1 || "${need_mbedtls}" -eq 1 ) ]]; then
+    prepare_mbedtls_source
+    configure_mbedtls_for_android
+fi
+
+pids=()
+for abi in "${ANDROID_ABIS_TO_BUILD[@]}"; do
+    (
+        CLONE_DIR="${WORK_ROOT}/stage-${abi}"
+        stage_local_source
+        apply_android_patches
+        apply_local_patch_files
+        if [[ "${FN_PATCH_ONLY:-0}" -ne 1 ]]; then
+            build_fujinet_for_abi "${abi}"
+            [[ -f "${CLONE_DIR}/build/dist/libfujinet.so" ]] || fail "no libfujinet.so for ${abi}"
+        fi
+    ) > "${WORK_ROOT}/build-${abi}.log" 2>&1 &
+    pids+=("$!")
+done
+failed=0
+for index in "${!pids[@]}"; do
+    abi="${ANDROID_ABIS_TO_BUILD[${index}]}"
+    if wait "${pids[${index}]}"; then
+        echo "FujiNet ${abi}: done"
+    else
+        echo "FujiNet ${abi}: FAILED, the end of ${WORK_ROOT}/build-${abi}.log:" >&2
+        tail -n 40 "${WORK_ROOT}/build-${abi}.log" >&2
+        failed=1
+    fi
+done
+[[ "${failed}" -eq 0 ]] || exit 1
 if [[ "${FN_PATCH_ONLY:-0}" -eq 1 ]]; then
-    echo "FN_PATCH_ONLY: staged and patched ${CLONE_DIR}; skipping build."
+    echo "FN_PATCH_ONLY: staged and patched; not built."
     exit 0
 fi
 
+# Everything built: only now replace what the app packages.
 rm -rf "${GENERATED_ASSET_ROOT}" "${GENERATED_JNI_ROOT}"
-mkdir -p "${GENERATED_JNI_ROOT}"
-
 for index in "${!ANDROID_ABIS_TO_BUILD[@]}"; do
     abi="${ANDROID_ABIS_TO_BUILD[${index}]}"
-    build_fujinet_for_abi "${abi}"
-    DIST_DIR="${CLONE_DIR}/build/dist"
+    CLONE_DIR="${WORK_ROOT}/stage-${abi}"
     if [[ "${index}" == "0" ]]; then
-        copy_shared_outputs "${DIST_DIR}"
+        copy_shared_outputs "${CLONE_DIR}/build/dist"
     fi
-    copy_abi_output "${abi}" "${DIST_DIR}"
+    copy_abi_output "${abi}" "${CLONE_DIR}/build/dist"
 done
-
 printf '%s\n' "${ANDROID_ABIS_TO_BUILD[@]}" > "${GENERATED_ASSET_ROOT}/android-abis.txt"
-
-echo "FujiNet Intv Android runtime outputs updated:"
-echo "  assets:  ${GENERATED_ASSET_ROOT}"
-for abi in "${ANDROID_ABIS_TO_BUILD[@]}"; do
-    echo "  jniLibs: ${GENERATED_JNI_ROOT}/${abi}/libfujinet.so"
-done
+echo "FujiNet runtime: ${ANDROID_ABIS_TO_BUILD[*]} from ${FUJINET_BUILD_DESCRIBE}"

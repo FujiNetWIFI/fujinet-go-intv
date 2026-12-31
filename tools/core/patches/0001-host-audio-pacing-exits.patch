@@ -1,0 +1,261 @@
+diff --git a/core/jzintv-generated/src/jzintv.c b/core/jzintv-generated/src/jzintv.c
+--- a/core/jzintv-generated/src/jzintv.c
++++ b/core/jzintv-generated/src/jzintv.c
+@@ -33,6 +33,7 @@
+ #include "demo/demo.h"
+ #include "stic/stic.h"
+ #include "speed/speed.h"
++#include "intv_host.h"
+ #include "debug/debug_.h"
+ #include "debug/debug_if.h"
+ #include "event/event.h"
+@@ -544,7 +545,8 @@ jzp_printf("cpu.now = %-8d  stic.now = %-8d diff = %-8d step = %-8d\n", (int)int
+ 
+         curr_time = get_time();
+ 
+-        if (!intv.debugging && !do_reset && (curr_time > disp_time + 1.0))
++        if (!intv.debugging && !do_reset && !intv_host_paced() &&
++            (curr_time > disp_time + 1.0))
+         {
+             disp_time = curr_time;
+             then  = now;
+diff --git a/core/jzintv-generated/src/speed/speed.c b/core/jzintv-generated/src/speed/speed.c
+--- a/core/jzintv-generated/src/speed/speed.c
++++ b/core/jzintv-generated/src/speed/speed.c
+@@ -23,6 +23,7 @@
+ #include "demo/demo.h"
+ #include "stic/stic.h"
+ #include "speed.h"
++#include "intv_host.h"
+ 
+ #define LATE_TOLERANCE     (256   * 1.e-6)
+ #define MICROSEC_PER_FRAME (speed->pal ? (19968. * 1.e-6) : (16688. * 1.e-6))
+@@ -41,6 +42,25 @@ uint32_t speed_tk(periph_t *p, uint32_t len)
+     double   sec, elapsed;
+     double   now, then;
+ 
++    /* -------------------------------------------------------------------- */
++    /*  The app paces the frames itself, where the STIC hands over the      */
++    /*  picture.  Here is only what makes that place exact: this tick is    */
++    /*  put on the cycle at which the STIC renders, so that the CPU stops   */
++    /*  there rather than a few thousand cycles into the next frame.        */
++    /* -------------------------------------------------------------------- */
++    if (intv_host_paced())
++    {
++        const uint64_t here  = p->now + len;
++        const uint64_t frame = speed->pal ? 19968 : 14934;
++        uint64_t       due   = speed->stic->next_frame_render + 1;
++
++        while (due <= here)
++            due += frame;
++        if (due - here > frame)     /*  A reset moved the STIC's frame.     */
++            due = here + frame;
++        p->min_tick = p->max_tick = (uint32_t)(due - here);
++        return len;
++    }
+ 
+     /* -------------------------------------------------------------------- */
+     /*  The value of 'len' says how long we've gone w/out a tick.  We       */
+diff --git a/core/jzintv/desktop/gfx_desktop.c b/core/jzintv/desktop/gfx_desktop.c
+--- a/core/jzintv/desktop/gfx_desktop.c
++++ b/core/jzintv/desktop/gfx_desktop.c
+@@ -302,7 +302,7 @@ void intv_host_capture_fill(intvvid_capture *dst)
+     dst->live = 1;
+ }
+ 
+-void gfx_stic_tick(gfx_t *const gfx)
++LOCAL void gfx_frame(gfx_t *const gfx)
+ {
+     gfx->tot_frames++;
+ 
+@@ -341,6 +341,12 @@ void gfx_stic_tick(gfx_t *const gfx)
+     return;
+ }
+ 
++void gfx_stic_tick(gfx_t *const gfx)
++{
++    gfx_frame(gfx);
++    intv_host_frame_end();
++}
++
+ void gfx_vid_enable(gfx_t *gfx, int enabled)
+ {
+     enabled = enabled == VID_ENABLED;
+diff --git a/core/jzintv/desktop/snd_desktop.c b/core/jzintv/desktop/snd_desktop.c
+--- a/core/jzintv/desktop/snd_desktop.c
++++ b/core/jzintv/desktop/snd_desktop.c
+@@ -34,6 +34,7 @@
+ #include "avi/avi.h"
+ 
+ #include "../intv_audio.h"
++#include "../intv_host.h"
+ 
+ LOCAL int32_t *mixbuf = NULL;
+ LOCAL uint32_t snd_tick(periph_t *const periph, uint32_t len);
+@@ -189,7 +190,8 @@ one_source:
+         /* Change 2 (see file header): apply attenuation and publish the
+          * mixed buffer here, synchronously -- this is our "device". */
+         apply_attenuation(snd, clean);
+-        intv_audio_publish(clean, snd->buf_size);
++        if (!intv_host_audio(clean, snd->buf_size))
++            intv_audio_publish(clean, snd->buf_size);
+ 
+         if (avi_active && avi_start_time(snd->pvt->avi) < snd->periph.now)
+             avi_record_audio(snd->pvt->avi, clean, snd->buf_size,
+diff --git a/core/jzintv/intv_host.c b/core/jzintv/intv_host.c
+--- a/core/jzintv/intv_host.c
++++ b/core/jzintv/intv_host.c
+@@ -8,6 +8,8 @@
+ #include "apple_realtime.h"
+ 
+ #include <pthread.h>
++#include <setjmp.h>
++#include <time.h>
+ #ifdef _WIN32
+ #  ifndef WIN32_LEAN_AND_MEAN
+ #    define WIN32_LEAN_AND_MEAN
+@@ -66,6 +68,7 @@ extern int jzintv_entry_point(int argc, char *argv[]);
+ extern void (*fujinet_post_cfg_init)(void);
+ 
+ static pthread_t s_thread;
++static int       s_made = 0;      /* s_thread is there to be joined */
+ static int       s_running = 0;
+ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+@@ -144,6 +147,59 @@ int intv_host_has_ecs_rom(const char *rom_dir)
+     return size == ECS_ROM_SIZE;
+ }
+ 
++void intv_host_fujinet_timing(unsigned *served, unsigned *late)
++{
++    fujinet_timing(served, late);
++}
++
++static intv_host_platform s_platform;
++
++void intv_host_set_platform(const intv_host_platform *platform)
++{
++    s_platform = *platform;
++}
++
++int intv_host_paced(void)
++{
++    return s_platform.pace != NULL;
++}
++
++int intv_host_audio(const int16_t *samples, int count)
++{
++    if (!s_platform.audio)
++        return 0;
++    s_platform.audio(samples, count);
++    return 1;
++}
++
++void intv_host_frame_end(void)
++{
++    if (s_platform.pace)
++        s_platform.pace(intv.pal_mode ? 19968000L : 16688160L);
++}
++
++/* jzIntv calls exit() on a cartridge or an option it cannot use, and this
++ * process has more in it than jzIntv: its sources are compiled with exit
++ * defined as this. */
++static jmp_buf s_gave_up;
++
++__attribute__((noreturn)) void intv_host_exit(int code)
++{
++    fprintf(stderr, "intv_host: jzIntv gave up (%d)\n", code);
++    longjmp(s_gave_up, 1);
++}
++
++int intv_host_wait_up(int timeout_ms)
++{
++    while (intv_host_is_running() && intv_frame_count() == 0 && timeout_ms > 0)
++    {
++        const struct timespec nap = { 0, 5000000 };
++        nanosleep(&nap, NULL);
++        timeout_ms -= 5;
++    }
++    return intv_host_is_running();
++}
++
+ static void (*s_thread_hook)(void) = NULL;
+ 
+ void intv_host_set_thread_hook(void (*hook)(void))
+@@ -233,7 +289,8 @@ static void *thread_main(void *arg)
+     if (s_thread_hook)
+         s_thread_hook();
+     apple_realtime_begin(1e9 / 60.0);   /* a real-time slot on macOS; a no-op elsewhere */
+-    jzintv_entry_point(s_argc, s_argv);
++    if (setjmp(s_gave_up) == 0)
++        jzintv_entry_point(s_argc, s_argv);
+ 
+     pthread_mutex_lock(&s_lock);
+     s_running = 0;
+@@ -303,6 +360,7 @@ int intv_host_start(const intv_host_opts *opts)
+         return -1;
+     }
+     pthread_mutex_unlock(&s_lock);
++    intv_host_stop();       /* one that ended by itself is still to be joined */
+ 
+     if (!opts || !opts->rom_dir)
+     {
+@@ -473,21 +531,20 @@ int intv_host_start(const intv_host_opts *opts)
+         free_argv();
+         return -1;
+     }
++    s_made = 1;
+ 
+     return 0;
+ }
+ 
+ void intv_host_stop(void)
+ {
+-    pthread_mutex_lock(&s_lock);
+-    const int running = s_running;
+-    pthread_mutex_unlock(&s_lock);
+-
+-    if (!running)
++    if (!s_made)
+         return;
+ 
++    /* It may have ended by itself. */
+     intv.do_exit = 1;
+     pthread_join(s_thread, NULL);
++    s_made = 0;
+     free_argv();
+ }
+ 
+diff --git a/core/jzintv/intv_host.h b/core/jzintv/intv_host.h
+--- a/core/jzintv/intv_host.h
++++ b/core/jzintv/intv_host.h
+@@ -123,6 +123,29 @@ int intv_host_fujinet_link(void);
+  * to include the emulator thread. Pass NULL to clear. */
+ void intv_host_set_thread_hook(void (*hook)(void));
+ 
++/* What the app does in place of the ring and the throttle here. `audio` takes
++ * the samples as they are mixed (mono at 48 kHz); `pace` waits until the next
++ * frame is due (a frame lasts frame_ns). Both are called on the emulator's
++ * thread, `pace` when the picture is published: 80 cycles before the vertical
++ * blank, whose interrupt is where programs read the controllers, so what is
++ * pressed during the wait still counts. NULL is the host's own. Set before
++ * intv_host_start. */
++typedef struct {
++    void (*audio)(const int16_t *samples, int count);
++    void (*pace)(long frame_ns);
++} intv_host_platform;
++void intv_host_set_platform(const intv_host_platform *platform);
++int  intv_host_audio(const int16_t *samples, int count); /* 1: taken */
++void intv_host_frame_end(void);
++int  intv_host_paced(void);
++
++/* See fujinet_timing(). */
++void intv_host_fujinet_timing(unsigned *served, unsigned *late);
++
++/* Waits for the first frame after intv_host_start: 1, or 0 when jzIntv gave up
++ * on what it was given (it calls exit(), which ends only its thread here). */
++int  intv_host_wait_up(int timeout_ms);
++
+ /* Registers a callback the emulator thread runs right after every jzIntv
+  * cfg_init() -- the first boot and each session restart (jzintv.c's
+  * `reload:`). cfg_init rebuilds the CPU and bus, which drops anything a host
